@@ -8,6 +8,7 @@ from langchain_core.documents import Document
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
 from langchain_huggingface import HuggingFaceEmbeddings
+from langchain_pinecone import PineconeEmbeddings
 from langchain_pinecone import PineconeVectorStore
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from pypdf import PdfReader
@@ -46,11 +47,10 @@ def classify_source(path: Path) -> str:
     return "document"
 
 @st.cache_resource(show_spinner=False)
-def get_embeddings() -> HuggingFaceEmbeddings:
-    return HuggingFaceEmbeddings(
-        model_name=EMBEDDING_MODEL,
-        model_kwargs={"device": "cpu"},
-        encode_kwargs={"normalize_embeddings": True},
+def get_embeddings() -> PineconeEmbeddings:
+    return PineconeEmbeddings(
+        pinecone_api_key=os.environ["PINECONE_API_KEY"],
+        model="multilingual-e5-large",
     )
 
 @st.cache_resource(show_spinner=False)
