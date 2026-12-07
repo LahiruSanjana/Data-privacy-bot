@@ -1,50 +1,26 @@
 from __future__ import annotations
 import os
-from pathlib import Path
+from collections.abc import Iterator
 import streamlit as st
 from dotenv import load_dotenv
-from pinecone import Pinecone, ServerlessSpec
 from langchain_core.documents import Document
+from langchain_core.messages import AIMessageChunk
 from langchain_core.prompts import ChatPromptTemplate
 from langchain_groq import ChatGroq
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_pinecone import PineconeEmbeddings
 from langchain_pinecone import PineconeVectorStore
-from langchain_text_splitters import RecursiveCharacterTextSplitter
-from pypdf import PdfReader
-
+from ingest import get_pdf_files
+from retriever import QUERY_CACHE, retrieve_documents
 load_dotenv()
 
-BASE_DIR = Path(__file__).resolve().parent
 INDEX_NAME = os.getenv("PINECONE_INDEX_NAME", "my-business-chatbot")
 GROQ_MODEL = os.getenv("GROQ_MODEL", "llama-3.1-8b-instant")
 EMBEDDING_MODEL = os.getenv("EMBEDDING_MODEL", "BAAI/bge-m3")
-PINECONE_CLOUD = os.getenv("PINECONE_CLOUD", "aws")
-PINECONE_REGION = os.getenv("PINECONE_REGION", "us-east-1")
 
-DOC_SCOPE = os.getenv("DOC_SCOPE", "public").strip().lower()
-
-PDF_GLOBS = ["*.pdf"]
-PUBLIC_HINTS = ("public", "customer", "guide")
-PRIVATE_HINTS = ("internal", "management", "confidential")
 
 def missing_env_vars() -> list[str]:
     required = ["GROQ_API_KEY", "PINECONE_API_KEY"]
     return [name for name in required if not os.getenv(name)]
-
-def get_pdf_files() -> list[Path]:
-    pdfs: list[Path] = []
-    for pattern in PDF_GLOBS:
-        pdfs.extend(BASE_DIR.glob(pattern))
-    return sorted({path.resolve() for path in pdfs})
-
-def classify_source(path: Path) -> str:
-    name = path.name.lower()
-    if any(hint in name for hint in PRIVATE_HINTS):
-        return "private"
-    if any(hint in name for hint in PUBLIC_HINTS):
-        return "public"
-    return "document"
 
 @st.cache_resource(show_spinner=False)
 def get_embeddings() -> PineconeEmbeddings:
@@ -61,91 +37,18 @@ def get_llm() -> ChatGroq:
         temperature=0.2,
     )
 
-def ensure_index(embedding_dimension: int) -> bool:
-    pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
-    if not pc.has_index(INDEX_NAME):
-        pc.create_index(
-            name=INDEX_NAME,
-            dimension=embedding_dimension,
-            metric="cosine",
-            spec=ServerlessSpec(cloud=PINECONE_CLOUD, region=PINECONE_REGION),
-        )
-        return False
-    return True 
-
-def load_documents() -> list[Document]:
-    splitter = RecursiveCharacterTextSplitter(chunk_size=600, chunk_overlap=60)
-    chunks = []
-
-    for pdf_path in get_pdf_files():
-        source = classify_source(pdf_path)
-        
-        reader = PdfReader(str(pdf_path))
-        documents = []
-        for page_number, page in enumerate(reader.pages, start=1):
-            page_text = page.extract_text() or ""
-            if not page_text.strip():
-                continue
-            documents.append(
-                Document(
-                    page_content=page_text,
-                    metadata={"page": page_number, "file_name": pdf_path.name},
-                )
-            )
-
-        split_documents = splitter.split_documents(documents)
-
-        for chunk in split_documents:
-            chunk.metadata.update(
-                {
-                    "source": source,
-                    "file_name": pdf_path.name,
-                }
-            )
-
-        chunks.extend(split_documents)
-
-    return chunks
-
 
 @st.cache_resource(show_spinner=False)
 def build_vector_store() -> PineconeVectorStore:
-    embeddings = get_embeddings()
-    dim = len(embeddings.embed_query("dimension probe"))
-    index_exists = ensure_index(dim)
+    return PineconeVectorStore(index_name=INDEX_NAME, embedding=get_embeddings(), pinecone_api_key=os.environ["PINECONE_API_KEY"])
 
-    if index_exists:
-        return PineconeVectorStore(
-            index_name=INDEX_NAME,
-            embedding=embeddings,
-            pinecone_api_key=os.environ["PINECONE_API_KEY"],
-        )
-    
-    documents = load_documents()
-    if not documents:
-        raise RuntimeError("No PDF documents found to index.")
-
-    return PineconeVectorStore.from_documents(
-        documents=documents,
-        embedding=embeddings,
-        index_name=INDEX_NAME,
-        pinecone_api_key=os.environ["PINECONE_API_KEY"],
-    )
-
-
-def build_retriever(vector_store: PineconeVectorStore):
-    search_kwargs = {"k": 3}
-    
-    if DOC_SCOPE == "public":
-        search_kwargs["filter"] = {"source": "public"}
-    elif DOC_SCOPE == "private":
-        search_kwargs["filter"] = {"source": "private"}
-        
-    return vector_store.as_retriever(search_kwargs=search_kwargs)
-
-
-def answer_question(question: str, retriever, llm: ChatGroq) -> tuple[str, list]:
-    documents = retriever.invoke(question)
+def answer_question(
+    question: str,
+    user_role: str,
+    vector_store: PineconeVectorStore,
+    llm: ChatGroq,
+) -> tuple[Iterator[AIMessageChunk], list[Document], float, bool]:
+    documents, latency_ms, is_cache_hit = retrieve_documents(question, user_role, vector_store)
     context = "\n\n".join(
         f"Source: {doc.metadata.get('file_name', 'unknown')} | Page: {doc.metadata.get('page', '?')}\n{doc.page_content}"
         for doc in documents
@@ -172,8 +75,8 @@ def answer_question(question: str, retriever, llm: ChatGroq) -> tuple[str, list]
     )
 
     chain = prompt | llm
-    response = chain.invoke({"question": question, "context": context})
-    return response.content, documents
+    response_stream = chain.stream({"question": question, "context": context})
+    return response_stream, documents, latency_ms, is_cache_hit
 
 
 def main() -> None:
@@ -188,23 +91,23 @@ def main() -> None:
 
     with st.sidebar:
         st.header("Settings")
+        user_role = st.selectbox("Active User Role", ["guest", "employee", "admin"], index=0)
+        if "current_role" not in st.session_state:
+            st.session_state.current_role = user_role
+        if st.session_state.current_role != user_role:
+            st.session_state.messages = []
+            st.session_state.current_role = user_role
+
         st.write(f"Index: {INDEX_NAME}")
         st.write(f"Groq model: {GROQ_MODEL}")
         st.write(f"Embedding model: {EMBEDDING_MODEL}")
-        st.write(f"Document scope: {DOC_SCOPE}")
         st.write(f"PDF files: {len(get_pdf_files())}")
 
-        if st.button("Force Re-index PDFs", use_container_width=True):
-            pc = Pinecone(api_key=os.environ["PINECONE_API_KEY"])
-            if pc.has_index(INDEX_NAME):
-                pc.delete_index(INDEX_NAME)
-            st.cache_resource.clear()
-            st.success("Index deleted and cache cleared. Re-indexing...")
-            st.rerun()
+        if st.button("Clear Query Cache", use_container_width=True):
+            QUERY_CACHE.clear()
 
     try:
         vector_store = build_vector_store()
-        retriever = build_retriever(vector_store)
         llm = get_llm()
     except Exception as exc:
         st.error(f"Failed to initialize the RAG pipeline: {exc}")
@@ -229,8 +132,17 @@ def main() -> None:
 
         with st.chat_message("assistant"):
             with st.spinner("Searching documents..."):
-                answer, sources = answer_question(user_question, retriever, llm)
-                st.markdown(answer)
+                response_stream, sources, latency_ms, is_cache_hit = answer_question(
+                    user_question,
+                    user_role,
+                    vector_store,
+                    llm,
+                )
+                answer = st.write_stream(response_stream)
+                cache_status = "HIT ⚡" if is_cache_hit else "MISS"
+                st.caption(
+                    f"Retrieval: {latency_ms:.2f} ms | Cache: {cache_status} | Role: {user_role.upper()}"
+                )
                 
                 formatted_sources = []
                 if sources:
